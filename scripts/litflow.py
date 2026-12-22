@@ -5,10 +5,13 @@
 """litflow: search the literature and download full text (Elsevier, Wiley, Springer, open access).
 
   check                                   which keys are set and what full text you can actually get
-  search "query" [-n 20] [--year-from Y] [--sort relevance|cited|date] [--source auto|scopus|openalex]
-  related DOI [--mode similar|citations|references] [-n 20]
+  search "query" [-n 20] [--year-from Y] [--sort relevance|cited|date] [--source SOURCE[,SOURCE...]]
+         sources: auto, scopus, wos, openalex, s2, crossref, europepmc, arxiv
+  related DOI [--mode similar|citations|references] [--source auto|openalex|s2|wos] [-n 20]
   fetch RUN_DIR [--only 1,3,5]            download full text for (some of) a search's results
-  fetch --dois DOI [DOI ...]
+  fetch --dois DOI [DOI ...]              (add --collection NAME to put papers into Zotero)
+  run "query" ...                         search + fetch everything found
+  attach KEY FILE [--name NAME]           attach a local file (browser download) to a Zotero item
   ris RUN_DIR                             rebuild library.ris (e.g. after adding PDFs by hand)
   selftest [--keep]                       run the whole workflow on known papers, report PASS/FAIL
 
@@ -19,9 +22,11 @@ Full text per paper, first hit wins:
                (and the accepted-manuscript PDF and supplementary files when Elsevier lists them)
   Wiley     -> TDM API -> publisher PDF
   Springer  -> open-access JATS XML -> Markdown with figures and tables, plus a printed PDF
-  any       -> open-access copy found by OpenAlex: PMC PDF, Europe PMC XML, or a repository PDF
+  any       -> open-access copy: arXiv, PMC PDF, Europe PMC XML, or a repository PDF found by
+               OpenAlex, Unpaywall (needs LITFLOW_EMAIL) or Semantic Scholar
+  Zotero    -> its own Find Available PDF, with --collection and the bundled plugin
 Subscription content (Elsevier, Wiley) needs your institution's network/VPN or, for Elsevier,
-an institutional token (ELSEVIER_INSTTOKEN).
+an institutional token (ELSEVIER_INSTTOKEN). Everything else works from anywhere.
 """
 from __future__ import annotations
 
@@ -65,14 +70,18 @@ def env(name: str) -> str:
 
 
 KEYS = {n: env(n) for n in ("ELSEVIER_API_KEY", "ELSEVIER_INSTTOKEN", "WILEY_TDM_TOKEN",
-                             "SPRINGER_OA_API_KEY", "OPENALEX_API_KEY")}
-EMAIL = env("LITFLOW_EMAIL")  # optional; sent to OpenAlex/Crossref as polite contact
+                             "SPRINGER_OA_API_KEY", "OPENALEX_API_KEY", "S2_API_KEY", "WOS_API_KEY")}
+EMAIL = env("LITFLOW_EMAIL")  # optional; polite contact for OpenAlex/Crossref, required by Unpaywall
 HOME = Path(env("LITFLOW_HOME") or Path.home() / "litflow")
 ELSEVIER = ("10.1016/",)
 WILEY = ("10.1002/", "10.1111/", "10.1113/", "10.1046/")
 SPRINGER = ("10.1007/", "10.1038/", "10.1186/", "10.1140/", "10.1557/")
 SCOPUS_FIELD = re.compile(r"\b(TITLE|ABS|KEY|TITLE-ABS-KEY|AUTH|AUTHOR-NAME|SRCTITLE|DOI|PUBYEAR|AFFIL|ALL|"
                           r"AUTHKEY|LANGUAGE|DOCTYPE|SUBJAREA|OPENACCESS|PUBLISHER)\s*\(", re.I)
+WOS_URL = "https://api.clarivate.com/api/wos"  # Web of Science Expanded API
+WOS_FIELD = re.compile(r"\b(TS|TI|AB|AU|AI|SO|DO|PY|OG|DT|IS|UT|PMID|FPY|VL|PG|CS|TA)\s*=", re.I)
+S2_URL = "https://api.semanticscholar.org/graph/v1/paper"
+EPMC_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest"
 BROWSER_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36"}
 PMC_S3 = "https://pmc-oa-opendata.s3.amazonaws.com/"  # NIH PMC open-access dataset (PDF, XML, images)
 
@@ -184,6 +193,231 @@ def openalex_search(query: str, n: int, year_from: int | None, sort: str) -> lis
     return rows
 
 
+def clean(s: Any) -> str:
+    """Plain text from an API field that may hold HTML/JATS tags and entities."""
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", html_lib.unescape(str(s or "")))).strip()
+
+
+def as_list(x: Any) -> list:
+    return x if isinstance(x, list) else [x] if x else []
+
+
+def s2_get(url: str, params: dict) -> requests.Response:
+    """Semantic Scholar GET with exponential backoff on 429 (their terms ask for it). Without a key
+    the shared pool is often full, so give up sooner."""
+    h = {"x-api-key": KEYS["S2_API_KEY"]} if KEYS["S2_API_KEY"] else {}
+    tries = 5 if h else 3
+    for i in range(tries):
+        r = requests.get(url, params=params, headers=h, timeout=60)
+        if r.status_code != 429 or i == tries - 1:
+            break
+        time.sleep(2 ** i)
+    return r
+
+
+S2_FIELDS = "title,externalIds,venue,year,citationCount,isOpenAccess,authors,abstract"
+
+
+def s2_row(p: dict) -> dict:
+    ids = p.get("externalIds") or {}
+    doi = ids.get("DOI") or (f"10.48550/arXiv.{ids['ArXiv']}" if ids.get("ArXiv") else "")
+    return row(doi, p.get("title") or "", ((p.get("authors") or [{}])[0] or {}).get("name", ""), p.get("venue") or "",
+               p.get("year"), p.get("citationCount"), p.get("isOpenAccess"), p.get("abstract") or "")
+
+
+def s2_search(query: str, n: int, year_from: int | None, sort: str) -> list[dict]:
+    p = {"query": query, "limit": min(n, 100), "fields": S2_FIELDS}
+    if year_from:
+        p["year"] = f"{year_from}-"
+    r = s2_get(f"{S2_URL}/search", p)
+    r.raise_for_status()
+    rows = [s2_row(x) for x in r.json().get("data") or []]
+    log(f"Semantic Scholar: {query}  ->  {r.json().get('total', '?')} hits, showing {len(rows)}")
+    return resort(rows, sort)
+
+
+def s2_related(doi: str, n: int, mode: str) -> list[dict]:
+    r = s2_get(f"{S2_URL}/DOI:{doi}/{mode}", {"limit": min(n, 1000), "fields": S2_FIELDS})
+    r.raise_for_status()
+    k = "citingPaper" if mode == "citations" else "citedPaper"
+    return resort([s2_row(x[k]) for x in r.json().get("data") or [] if x.get(k)], "cited")
+
+
+def crossref_search(query: str, n: int, year_from: int | None, sort: str) -> list[dict]:
+    p: dict[str, Any] = {"query.bibliographic": query, "rows": min(n, 200), "filter": "type:journal-article",
+                         "sort": {"relevance": "relevance", "cited": "is-referenced-by-count", "date": "published"}[sort],
+                         "select": "DOI,title,author,container-title,issued,is-referenced-by-count,abstract"}
+    if year_from:
+        p["filter"] += f",from-pub-date:{year_from}"
+    if EMAIL:
+        p["mailto"] = EMAIL
+    r = requests.get("https://api.crossref.org/works", params=p, timeout=60)
+    r.raise_for_status()
+    rows = []
+    for x in r.json()["message"].get("items", []):
+        a = (x.get("author") or [{}])[0]
+        rows.append(row(x.get("DOI", ""), clean((x.get("title") or [""])[0]),
+                        " ".join(filter(None, [a.get("given"), a.get("family") or a.get("name")])),
+                        clean((x.get("container-title") or [""])[0]),
+                        ((x.get("issued") or {}).get("date-parts") or [[""]])[0][0],
+                        x.get("is-referenced-by-count"), False, clean(x.get("abstract"))))
+    log(f"Crossref: {query}  ->  showing {len(rows)}")
+    return rows
+
+
+def europepmc_search(query: str, n: int, year_from: int | None, sort: str) -> list[dict]:
+    """Europe PMC: PubMed plus life-science preprints, with abstracts."""
+    q = f"({query})" + (f" AND FIRST_PDATE:[{year_from}-01-01 TO 3000-01-01]" if year_from else "")
+    p = {"query": q, "format": "json", "resultType": "core", "pageSize": min(n, 1000),
+         "sort": {"relevance": "", "cited": "CITED desc", "date": "P_PDATE_D desc"}[sort]}
+    r = requests.get(f"{EPMC_URL}/search", params=p, timeout=60)
+    r.raise_for_status()
+    rows = [row(x.get("doi", ""), clean(x.get("title")).rstrip("."), (x.get("authorString") or "").split(",")[0].rstrip("."),
+                ((x.get("journalInfo") or {}).get("journal") or {}).get("title", "") or (x.get("bookOrReportDetails") or {}).get("publisher", ""),
+                x.get("pubYear"), x.get("citedByCount"), x.get("isOpenAccess") == "Y", clean(x.get("abstractText")))
+            for x in r.json()["resultList"]["result"]]
+    log(f"Europe PMC: {q}  ->  {r.json().get('hitCount', '?')} hits, showing {len(rows)}")
+    return rows
+
+
+def arxiv_search(query: str, n: int, year_from: int | None, sort: str) -> list[dict]:
+    """arXiv preprints. It has no citation counts, so 'cited' falls back to relevance."""
+    q = query if re.search(r"\b(all|ti|au|abs|cat|jr|id):", query) else " AND ".join(
+        f"all:{w}" for w in re.findall(r'"[^"]+"|[^\s"]+', query))
+    if year_from:
+        q = f"({q}) AND submittedDate:[{year_from}01010000 TO 300001010000]"
+    r = requests.get("https://export.arxiv.org/api/query", timeout=60, params={
+        "search_query": q, "max_results": min(n, 200), "sortBy": "submittedDate" if sort == "date" else "relevance"})
+    r.raise_for_status()
+    ns = {"a": "http://www.w3.org/2005/Atom", "x": "http://arxiv.org/schemas/atom"}
+    rows = []
+    for e in ET.fromstring(r.content).findall("a:entry", ns):
+        t = lambda tag: clean(e.findtext(tag, "", ns))
+        aid = re.sub(r"v\d+$", "", t("a:id").split("/abs/")[-1])
+        rows.append(row(f"10.48550/arXiv.{aid}", t("a:title"), t("a:author/a:name"), t("x:journal_ref") or "arXiv",
+                        t("a:published")[:4], 0, True, t("a:summary")))
+    log(f"arXiv: {q}  ->  showing {len(rows)}")
+    return rows
+
+
+# Web of Science (Expanded API, needs an institutional key)
+def wos_get(path: str, params: dict) -> requests.Response:
+    """Expanded API call; retries the server errors it gives now and then."""
+    for attempt in (1, 2, 3):
+        r = requests.get(f"{WOS_URL}{path}", headers={"X-ApiKey": KEYS["WOS_API_KEY"]},
+                         params={"databaseId": "WOS", **params}, timeout=90)
+        if r.status_code < 500 or attempt == 3:
+            break
+        time.sleep(2 * attempt)
+    return r
+
+
+def wos_recs(r: requests.Response) -> list[dict]:
+    recs = ((r.json().get("Data") or {}).get("Records") or {}).get("records") or {}  # "" when nothing matches
+    return recs.get("REC") or []
+
+
+def wos_row(rec: dict) -> dict:
+    s, d = rec.get("static_data") or {}, rec.get("dynamic_data") or {}
+    summary = s.get("summary") or {}
+    titles = {t["type"]: t["content"] for t in as_list((summary.get("titles") or {}).get("title"))}
+    ids = {i["type"]: i["value"] for i in as_list(((d.get("cluster_related") or {}).get("identifiers") or {}).get("identifier"))}
+    names = as_list((summary.get("names") or {}).get("name"))
+    tc = {c["coll_id"]: c["local_count"] for c in as_list(((d.get("citation_related") or {}).get("tc_list") or {}).get("silo_tc"))}
+    ab = ((s.get("fullrecord_metadata") or {}).get("abstracts") or {}).get("abstract", {}).get("abstract_text", {}).get("p", "")
+    pub = summary.get("pub_info") or {}
+    return {**row(ids.get("doi") or ids.get("xref_doi", ""), clean(titles.get("item")),
+                  names[0].get("display_name", "") if names else "", titles.get("source", ""), pub.get("pubyear"),
+                  tc.get("WOS"), pub.get("journal_oas_gold") == "Y", clean(" ".join(map(str, as_list(ab))))),
+            "wos_uid": rec.get("UID", "")}
+
+
+def wos_search(query: str, n: int, year_from: int | None, sort: str) -> list[dict]:
+    q = query if WOS_FIELD.search(query) else f"TS=({query})"
+    if year_from:
+        q += f" AND PY=({year_from}-{dt.date.today().year + 1})"
+    sort_by = {"relevance": "RS+D", "cited": "TC+D", "date": "PY+D"}[sort]
+    rows: list[dict] = []
+    first, total = 1, 0
+    while len(rows) < n:
+        r = wos_get("", {"usrQuery": q, "count": min(100, n - len(rows)), "firstRecord": first, "sortField": sort_by})
+        r.raise_for_status()
+        total = int((r.json().get("QueryResult") or {}).get("RecordsFound") or 0)
+        page = [wos_row(x) for x in wos_recs(r)]
+        rows += page
+        first += len(page)
+        if not page or first > total:
+            break
+    log(f"Web of Science: {q}  ->  {total} hits, showing {len(rows)}")
+    return rows
+
+
+def wos_related(doi: str, n: int, mode: str) -> list[dict]:
+    """Citing papers (with abstracts) or the paper's own reference list (without)."""
+    r = wos_get("", {"usrQuery": f"DO=({doi})", "count": 1})
+    r.raise_for_status()
+    recs = wos_recs(r)
+    if not recs:
+        sys.exit(f"{doi} not found in Web of Science")
+    rows: list[dict] = []
+    first = 1
+    while len(rows) < n:
+        r = wos_get("/citing" if mode == "citations" else "/references",
+                    {"uniqueId": recs[0]["UID"], "count": min(100, n - len(rows)), "firstRecord": first})
+        r.raise_for_status()
+        total = int((r.json().get("QueryResult") or {}).get("RecordsFound") or 0)
+        page = [wos_row(x) for x in wos_recs(r)] if mode == "citations" else [
+            {**row(x.get("DOI", ""), clean(x.get("CitedTitle")), x.get("CitedAuthor", ""), x.get("CitedWork", ""),
+                   x.get("Year"), x.get("TimesCited")), "wos_uid": x.get("UID", "")} for x in as_list(r.json().get("Data"))]
+        rows += page
+        first += len(page)
+        if not page or first > total:
+            break
+    return resort(rows, "cited")
+
+
+def add_wos_citations(rows: list[dict]) -> None:
+    """Add Web of Science times-cited (wos_cited) to rows from other sources, 50 DOIs per call."""
+    need = [r for r in rows if r["doi"] and "wos_uid" not in r]
+    for i in range(0, len(need), 50):
+        chunk = need[i:i + 50]
+        try:
+            r = wos_get("", {"usrQuery": "DO=(" + " OR ".join(f'"{x["doi"]}"' for x in chunk) + ")", "count": 100})
+            r.raise_for_status()
+            found = {(w := wos_row(x))["doi"].lower(): w["cited_by"] for x in wos_recs(r)}
+            for x in chunk:
+                if x["doi"].lower() in found:
+                    x["wos_cited"] = found[x["doi"].lower()]
+        except (requests.RequestException, KeyError, ValueError, AttributeError) as e:
+            log(f"(Web of Science times-cited unavailable: {why(e)})")
+            return
+
+
+def why(e: Exception) -> str:
+    """Short reason for a failed request, without the URL (it can hold an API key)."""
+    resp = getattr(e, "response", None)
+    return f"HTTP {resp.status_code}" if resp is not None else type(e).__name__
+
+
+def resort(rows: list[dict], sort: str) -> list[dict]:
+    if sort == "relevance":
+        return rows
+    return sorted(rows, key=lambda r: r["cited_by"] if sort == "cited" else int(r["year"] or 0), reverse=True)
+
+
+def merge(lists: list[list[dict]]) -> list[dict]:
+    """Interleave several result lists and drop duplicates (same DOI, or same title)."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for i in range(max(map(len, lists), default=0)):
+        for r in (x[i] for x in lists if i < len(x)):
+            ids = {r["doi"].lower(), re.sub(r"\W+", "", r["title"].lower())} - {""}
+            if not ids & seen:
+                out.append(r)
+            seen |= ids
+    return out
+
+
 def add_abstracts(rows: list[dict]) -> None:
     """Fill missing abstracts: OpenAlex in batches, then Scopus one by one (OpenAlex lacks Elsevier's)."""
     need = [r for r in rows if r["doi"] and not r["abstract"]]
@@ -195,7 +429,7 @@ def add_abstracts(rows: list[dict]) -> None:
             for x in chunk:
                 x["abstract"] = got.get(x["doi"].lower(), "")
         except requests.RequestException as e:
-            log(f"(OpenAlex abstracts unavailable: {e})")
+            log(f"(OpenAlex abstracts unavailable: {why(e)})")
     if not KEYS["ELSEVIER_API_KEY"]:
         return
     for x in (r for r in need if not r["abstract"]):
@@ -209,7 +443,7 @@ def add_abstracts(rows: list[dict]) -> None:
             pass
 
 
-def related(doi: str, n: int, mode: str) -> list[dict]:
+def openalex_related(doi: str, n: int, mode: str) -> list[dict]:
     """OpenAlex: related works, papers citing this one, or its references."""
     r = requests.get(f"https://api.openalex.org/works/doi:{doi}", params=oa_params(), timeout=30)
     r.raise_for_status()
@@ -221,38 +455,98 @@ def related(doi: str, n: int, mode: str) -> list[dict]:
     rows: list[dict] = []
     for i in range(0, len(ids[:200]), 50):
         rows += openalex_works(50, filter="openalex:" + "|".join(ids[i:i + 50]))
-    return sorted(rows, key=lambda x: -x["cited_by"])[:n]
+    return resort(rows, "cited")[:n]
 
 
-def save_and_show(rows: list[dict], label: str, args) -> None:
+def related(doi: str, n: int, mode: str, source: str = "auto") -> list[dict]:
+    if source == "wos":
+        return wos_related(doi, n, mode)
+    if source == "s2":
+        return s2_related(doi, n, mode)
+    try:
+        rows = openalex_related(doi, n, mode)
+        reason = "nothing found"
+    except requests.RequestException as e:
+        if source == "openalex" or mode == "similar":
+            raise
+        rows, reason = [], why(e)
+    if not rows and source == "auto" and mode != "similar":
+        log(f"(OpenAlex: {reason}; trying Semantic Scholar)")
+        rows = s2_related(doi, n, mode)
+    return rows
+
+
+def save_and_show(rows: list[dict], label: str, args) -> Path:
     if not args.no_abstracts:
         add_abstracts(rows)
+    if KEYS["WOS_API_KEY"] and not args.no_wos:
+        add_wos_citations(rows)
     run_dir = Path(args.out) if args.out else HOME / "runs" / (
         f"{dt.datetime.now():%Y%m%d-%H%M}_" + (re.sub(r"[^A-Za-z0-9]+", "-", label).strip("-")[:40] or "query"))
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "query.txt").write_text(label, encoding="utf-8")
     (run_dir / "results.json").write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
+    with open(run_dir / "results.csv", "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=["n", *row(), "wos_cited", "wos_uid"])
+        w.writeheader()
+        w.writerows({"n": i, **r} for i, r in enumerate(rows, 1))
     for i, r in enumerate(rows, 1):
-        log(f"{i:>3}. [{r['year']}] {'OA' if r['open_access'] else '  '} cit={r['cited_by']:<4} {r['title']}")
+        wos = f" wos={r['wos_cited']:<4}" if "wos_cited" in r else ""
+        log(f"{i:>3}. [{r['year']}] {'OA' if r['open_access'] else '  '} cit={r['cited_by']:<4}{wos} {r['title']}")
         log(f"      {r['first_author']} | {r['journal']} | {r['doi'] or 'no DOI'}")
         if r["abstract"]:
             a = r["abstract"][:300] + ("…" if len(r["abstract"]) > 300 else "")
             log(textwrap.fill(a, 110, initial_indent="      ", subsequent_indent="      "))
         log()
     log(f"run dir: {run_dir}")
+    return run_dir
+
+
+SOURCES = {"scopus": scopus_search, "wos": wos_search, "openalex": openalex_search, "s2": s2_search,
+           "crossref": crossref_search, "europepmc": europepmc_search, "arxiv": arxiv_search}
+SOURCE_KEY = {"scopus": "ELSEVIER_API_KEY", "wos": "WOS_API_KEY"}  # the others work without a key
+
+
+def do_search(args) -> list[dict]:
+    """One source, several merged ('openalex,arxiv'), or auto: the first of Scopus (with a key),
+    OpenAlex and Crossref that answers."""
+    names = [s.strip() for s in args.source.lower().split(",") if s.strip()]
+    auto = names == ["auto"]
+    if auto:
+        names = (["scopus"] if KEYS["ELSEVIER_API_KEY"] else []) + ["openalex", "crossref"]
+    for s in names:
+        if s not in SOURCES:
+            sys.exit(f"unknown source '{s}'; choose from auto, {', '.join(SOURCES)}")
+        if s in SOURCE_KEY and not KEYS[SOURCE_KEY[s]]:
+            sys.exit(f"{SOURCE_KEY[s]} is not set (see SETUP.md); openalex, s2, crossref, europepmc and arxiv need no key")
+    lists = []
+    for s in names:
+        try:
+            lists.append(SOURCES[s](args.query, args.n, args.year_from, args.sort))
+            if auto:
+                break
+        except requests.RequestException as e:
+            log(f"({s} unavailable: {why(e)}{'; trying the next source' if auto and s != names[-1] else ''})")
+    if not lists:
+        sys.exit("no search source answered; try again later or another --source")
+    return lists[0] if len(lists) == 1 else resort(merge(lists), args.sort)
 
 
 def cmd_search(args) -> int:
-    use_scopus = args.source == "scopus" or (args.source == "auto" and KEYS["ELSEVIER_API_KEY"])
-    if use_scopus and not KEYS["ELSEVIER_API_KEY"]:
-        sys.exit("ELSEVIER_API_KEY is not set (see SETUP.md), or use --source openalex")
-    fn = scopus_search if use_scopus else openalex_search
-    save_and_show(fn(args.query, args.n, args.year_from, args.sort), args.query, args)
+    save_and_show(do_search(args), args.query, args)
     return 0
 
 
 def cmd_related(args) -> int:
-    save_and_show(related(args.doi, args.n, args.mode), f"{args.mode} of {args.doi}", args)
+    if args.source == "wos" and not KEYS["WOS_API_KEY"]:
+        sys.exit("WOS_API_KEY is not set (see SETUP.md)")
+    if args.source in ("wos", "s2") and args.mode == "similar":
+        sys.exit("'similar' comes from OpenAlex only; drop --source, or use --mode citations|references")
+    try:
+        rows = related(args.doi, args.n, args.mode, args.source)
+    except requests.RequestException as e:
+        sys.exit(f"related papers unavailable: {why(e)}")
+    save_and_show(rows, f"{args.mode} of {args.doi}", args)
     return 0
 
 
@@ -312,33 +606,78 @@ def pmc_s3_files(pmcid: str) -> list[str]:
     return _pmc_cache[pmcid]
 
 
-def open_access(doi: str, pdf: Path, xml: Path) -> str:
-    """Open-access copy via OpenAlex: 'pdf' (PMC or repository), 'xml' (Europe PMC) or why not."""
-    r = requests.get(f"https://api.openalex.org/works/doi:{doi}", params=oa_params(), timeout=30)
-    if r.status_code != 200:
-        return f"openalex http {r.status_code}"
-    w = r.json()
-    pmcid = ((w.get("ids") or {}).get("pmcid") or "").rsplit("/", 1)[-1]
-    if pmcid:  # PMC's website blocks scripts; its open-access bucket and Europe PMC don't
-        pmcid = pmcid if pmcid.upper().startswith("PMC") else "PMC" + pmcid
-        key = next((k for k in pmc_s3_files(pmcid) if k.endswith(".pdf")), "")
-        if key and download(PMC_S3 + key, pdf) and pdf.read_bytes()[:5] == b"%PDF-":
-            return "pdf"
-        e = requests.get(f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML", timeout=60)
-        if e.status_code == 200 and b"<body" in e.content:
-            xml.write_bytes(e.content)
-            return "xml"
-    locs = [w.get("best_oa_location") or {}] + (w.get("locations") or [])
-    urls = list(dict.fromkeys(str(x["pdf_url"]) for x in locs if x and x.get("pdf_url")))
+def epmc_pmcid(doi: str) -> str:
+    try:
+        r = requests.get(f"{EPMC_URL}/search", timeout=30, params={"query": f'DOI:"{doi}"', "format": "json"})
+        return next((x["pmcid"] for x in r.json()["resultList"]["result"]
+                     if x.get("pmcid") and x.get("doi", "").lower() == doi.lower()), "")
+    except (requests.RequestException, KeyError, ValueError):
+        return ""
+
+
+def more_pdf_urls(doi: str) -> list[str]:
+    """Open-access PDF links from Unpaywall and Semantic Scholar."""
+    urls: list[Any] = []
+    try:
+        if EMAIL:
+            r = requests.get(f"https://api.unpaywall.org/v2/{urllib.parse.quote(doi)}", params={"email": EMAIL}, timeout=30)
+            if r.ok:
+                urls += [x.get("url_for_pdf") for x in r.json().get("oa_locations") or []]
+    except (requests.RequestException, ValueError):
+        pass
+    try:
+        r = s2_get(f"{S2_URL}/DOI:{doi}", {"fields": "openAccessPdf,externalIds"})
+        if r.ok:
+            urls.append((r.json().get("openAccessPdf") or {}).get("url"))
+            if arx := (r.json().get("externalIds") or {}).get("ArXiv"):
+                urls.append(f"https://arxiv.org/pdf/{arx}")
+    except (requests.RequestException, ValueError):
+        pass
+    return [u for u in urls if u]
+
+
+def save_pdf(urls: list[str], pdf: Path) -> bool:
     for u in urls:
         try:
             p = requests.get(u, headers=BROWSER_UA, timeout=60)
             if p.status_code == 200 and p.content[:5] == b"%PDF-":
                 pdf.write_bytes(p.content)
-                return "pdf"
+                return True
         except requests.RequestException:
             pass
-    if urls or (w.get("open_access") or {}).get("is_oa"):
+    return False
+
+
+def open_access(doi: str, pdf: Path, xml: Path) -> str:
+    """Open-access copy: 'pdf' (arXiv, PMC or a repository), 'xml' (Europe PMC) or why not."""
+    if (m := re.match(r"10\.48550/arxiv\.(.+)", doi, re.I)):
+        return "pdf" if save_pdf([f"https://arxiv.org/pdf/{m.group(1)}"], pdf) else "arXiv did not return the PDF"
+    w: dict = {}
+    try:
+        r = requests.get(f"https://api.openalex.org/works/doi:{doi}", params=oa_params(), timeout=30)
+        w = r.json() if r.ok else {}
+    except (requests.RequestException, ValueError):
+        pass
+    pmcid = ((w.get("ids") or {}).get("pmcid") or "").rsplit("/", 1)[-1] or epmc_pmcid(doi)
+    if pmcid:  # PMC's website blocks scripts; its open-access bucket and Europe PMC don't
+        pmcid = pmcid if pmcid.upper().startswith("PMC") else "PMC" + pmcid
+        key = next((k for k in pmc_s3_files(pmcid) if k.endswith(".pdf")), "")
+        if key and download(PMC_S3 + key, pdf):
+            if pdf.read_bytes()[:5] == b"%PDF-":
+                return "pdf"
+            pdf.unlink()
+        if download(f"{EPMC_URL}/{pmcid}/fullTextXML", xml):
+            if b"<body" in xml.read_bytes():
+                return "xml"
+            xml.unlink()
+    locs = [w.get("best_oa_location") or {}] + (w.get("locations") or [])
+    urls = list(dict.fromkeys(str(x["pdf_url"]) for x in locs if x and x.get("pdf_url")))
+    if save_pdf(urls, pdf):
+        return "pdf"
+    more = [u for u in dict.fromkeys(more_pdf_urls(doi)) if u not in urls]
+    if save_pdf(more, pdf):
+        return "pdf"
+    if urls or more or (w.get("open_access") or {}).get("is_oa"):
         return "open access, but the site blocks scripts -> browser"
     return "no open-access copy"
 
@@ -554,14 +893,23 @@ def markdown_to_pdf(md: str, folder: Path, pdf: Path) -> bool:
     page.write_text(f'<!doctype html><html><head><meta charset="utf-8"><title>{title}</title>'
                     f"<style>{CSS}</style></head><body>{body}</body></html>", encoding="utf-8")
     profile = folder / ".print-profile"
+    pdf.unlink(missing_ok=True)
     try:
         subprocess.run([exe, "--headless=new", "--disable-gpu", "--no-pdf-header-footer", "--no-first-run",
                         "--disable-extensions", f"--user-data-dir={profile}", f"--print-to-pdf={pdf}",
                         page.resolve().as_uri()], capture_output=True, timeout=120)
+        for _ in range(120):  # Edge may return at once and print from a child process: wait for the file
+            if pdf.exists() and b"%%EOF" in pdf.read_bytes()[-1024:]:
+                break
+            time.sleep(0.5)
     except (OSError, subprocess.TimeoutExpired):
         return False
     finally:
-        shutil.rmtree(profile, ignore_errors=True)
+        for _ in range(10):  # the browser may hold its profile for a moment longer
+            shutil.rmtree(profile, ignore_errors=True)
+            if not profile.exists():
+                break
+            time.sleep(0.5)
         page.unlink(missing_ok=True)
     return pdf.exists() and pdf.read_bytes()[:5] == b"%PDF-"
 
@@ -701,8 +1049,11 @@ def zcli(*a: str, timeout: int = 300) -> dict:
         return {"ok": False, "error": {"message": str(err)[:200]}}
 
 
-def zotero_add(doi: str, collection: str | None) -> str:
-    a = ["add", "doi", doi, "--attach-mode", "none", "--if-exists", "file"]
+def zotero_add(doi: str, collection: str | None, tag: str | None = None, if_exists: str = "file") -> str:
+    arxiv = re.match(r"10\.48550/arxiv\.(.+)", doi, re.I)  # not in Crossref, which `add doi` uses
+    a = ["add", *(["url", f"https://arxiv.org/abs/{arxiv.group(1)}"] if arxiv else ["doi", doi]), "--attach-mode", "none", "--if-exists", if_exists]
+    if tag:
+        a += ["--tags", tag]
     if collection:
         a += ["-c", collection, "--create-collections"]
     res = zcli(*a)
@@ -714,31 +1065,105 @@ def zotero_add(doi: str, collection: str | None) -> str:
 
 def zotero_find_pdf(key: str) -> bool:
     """Zotero's own 'Find Available PDF' through the bundled plugin, if installed."""
-    try:
-        r = requests.post(FIND_PDF, headers={"X-Find-PDF": "1"}, json={"keys": [key]}, timeout=300)
-        res = (r.json().get("results") or [{}])[0]
-        return res.get("status") in ("found", "already_has_file") and "pdf" in str(res.get("type", "pdf"))
-    except (requests.RequestException, ValueError):
+    for attempt in (1, 2):  # publishers often refuse the first attempt
+        try:
+            # force: look even if the item has a file, which may be only our printed PDF
+            r = requests.post(FIND_PDF, headers={"X-Find-PDF": "1"}, json={"keys": [key], "force": True}, timeout=300)
+            res = (r.json().get("results") or [{}])[0]
+            if res.get("status") == "found":
+                return "pdf" in str(res.get("type", "pdf"))
+        except (requests.RequestException, ValueError):
+            pass
+        if attempt == 1:
+            time.sleep(3)
+    return False
+
+
+def attachments(key: str) -> list[dict]:
+    kids = zcli("get", "children", key).get("data", {}).get("items", [])
+    return [k for k in kids if k.get("itemType") == "attachment" and not k.get("deleted")]
+
+
+def has_original(key: str) -> bool:
+    """The item already has a PDF of the paper itself: not our printed one, not a supplementary file."""
+    for a in attachments(key):
+        name = (a.get("filename") or a.get("title") or "").lower()
+        if (name.endswith(".pdf") or a.get("contentType") == "application/pdf") and not (
+                name.endswith(".rendered.pdf") or re.match(r"mmc\d+\.", name)):
+            return True
+    return False
+
+
+def zotero_attach(key: str, f: Path, link: bool, name: str = "") -> bool:
+    """Attach a file: linked where it is, or copied into Zotero's storage (then a Markdown text takes
+    its figs/ folder along, so its images keep working). A file of that name already there is fine."""
+    name = name or f.name
+    if any(name in (k.get("filename"), k.get("title")) for k in attachments(key)):
+        return True
+    res = zcli("attach", key, "--file", str(f.resolve()), "--filename", name, *(["--link"] if link else []))
+    if not res.get("ok"):
+        log(f"    ! Zotero: attach failed for {name}: {str(res.get('error', res))[:150]}")
         return False
+    figs = f.parent / "figs"
+    if not link and f.suffix == ".md" and figs.is_dir():
+        m = re.search(r"key `([A-Z0-9]{8})`", json.dumps(res.get("data", {}), ensure_ascii=False))
+        loc = re.search(r"Local path: `([^`]+)`", str(zcli("path", m.group(1)).get("data", {}).get("text", ""))) if m else None
+        if loc:
+            shutil.copytree(figs, Path(loc.group(1)).parent / "figs", dirs_exist_ok=True)
+        else:
+            log(f"    ! Zotero: could not find the storage folder of {name}; its figures stay in {figs}")
+    return True
 
 
-def to_zotero(x: dict, folder: Path, collection: str | None, link: bool, find_pdf: bool) -> None:
-    """Add the paper to Zotero and attach its best PDF and the Markdown text."""
-    key = x["zotero"] = zotero_add(x["doi"], collection)
+def drop_rendered(key: str) -> None:
+    """The original PDF is attached: trash the printed one, unless the user annotated it."""
+    for a in attachments(key):
+        name = a.get("filename") or a.get("title") or ""
+        if not name.endswith(".rendered.pdf"):
+            continue
+        res = zcli("annotations", "list", "--item-key", a["key"])
+        if not res.get("ok") or res.get("data"):  # annotated, or we can't tell: keep it
+            log(f"    kept {name}: it may have annotations; delete it in Zotero when done")
+        elif zcli("delete", "item", a["key"]).get("ok"):
+            log(f"    trashed {name} (original PDF attached)")
+
+
+def update_index() -> None:
+    """Refresh zotero-cli's semantic search index (needs the local Zotero database)."""
+    exe = shutil.which("zotero-cli")
+    if not exe:
+        return
+    log("updating the Zotero semantic search index")
+    try:
+        p = subprocess.run([exe, "db", "update", "--fulltext"], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=1800, env={**os.environ, "PYTHONUTF8": "1", "ZOTERO_LOCAL": "true"})
+        err = p.stderr[-200:] if p.returncode else ""
+    except subprocess.TimeoutExpired:
+        err = "timed out"
+    if err:
+        log(f"  ! index update failed (semantic search may miss the new papers): {err}")
+
+
+def to_zotero(x: dict, folder: Path, collection: str | None, link: bool, find_pdf: bool,
+              tag: str | None = None, if_exists: str = "file") -> None:
+    """Add the paper to Zotero and attach its best PDF, the Markdown text and supplementary files."""
+    key = x["zotero"] = zotero_add(x["doi"], collection, tag, if_exists)
     if not key:
         return
     stem = safe_name(x["doi"])
     real = next((p for s in (".pdf", ".accepted.pdf") if (p := folder / f"{stem}{s}").exists()), None)
-    if not real and find_pdf and not x["doi"].lower().startswith(ELSEVIER) and zotero_find_pdf(key):
-        x["got"] = "+".join(filter(None, [x["got"], "zotero-pdf"]))
-        real = True
-    files = [real if isinstance(real, Path) else None, None if real else folder / f"{stem}.rendered.pdf",
-             folder / f"{stem}.md"]
-    have = {k.get("title") for k in zcli("get", "children", key).get("data", {}).get("items", [])}
-    for f in (f for f in files if f and f.exists() and f.name not in have):
-        res = zcli("attach", key, "--file", str(f.resolve()), *(["--link"] if link else []))
-        if not res.get("ok"):
-            log(f"    ! Zotero: attach failed for {f.name}: {str(res.get('error', res))[:150]}")
+    if real:
+        found = zotero_attach(key, real, link)
+    else:
+        found = has_original(key) or (find_pdf and not x["doi"].lower().startswith(ELSEVIER) and zotero_find_pdf(key))
+        if found:
+            x["got"] = "+".join(filter(None, [x["got"], "zotero-pdf"]))
+    if found:
+        drop_rendered(key)
+    files = [*([] if found else [folder / f"{stem}.rendered.pdf"]), folder / f"{stem}.md",
+             *sorted((folder / "supplementary").glob("*"))]
+    for f in (f for f in files if f.exists()):
+        zotero_attach(key, f, link)
 
 
 def cmd_fetch(args) -> int:
@@ -754,6 +1179,20 @@ def cmd_fetch(args) -> int:
     if args.only:
         picks = {int(x) for x in re.split(r"[,\s]+", args.only.strip()) if x}
         rows = [r for i, r in enumerate(rows, 1) if i in picks]
+    return fetch_rows(rows, run_dir, args)
+
+
+def cmd_run(args) -> int:
+    rows = do_search(args)
+    return fetch_rows(rows, save_and_show(rows, args.query, args), args)
+
+
+def link_files(args) -> bool:
+    """Linked files (default) or copies in Zotero's storage: the flag wins, then LITFLOW_ZOTERO_FILES."""
+    return not args.zotero_import and env("LITFLOW_ZOTERO_FILES").lower() != "import"
+
+
+def fetch_rows(rows: list[dict], run_dir: Path, args) -> int:
     rows = [r for r in rows if r.get("doi")]
     zotero = args.zotero or args.collection or env("LITFLOW_ZOTERO") == "1"
     if zotero and not shutil.which("zotero-cli"):
@@ -763,10 +1202,13 @@ def cmd_fetch(args) -> int:
     report = []
     for r in rows:
         folder = run_dir / "papers" / safe_name(r["doi"])
-        x = fetch_one(r["doi"], folder)
+        try:
+            x = fetch_one(r["doi"], folder)
+        except requests.RequestException as e:  # one bad connection shouldn't stop the batch
+            x = {"doi": r["doi"], "got": "", "note": f"network error ({why(e)}); run fetch again"}
         x.update(title=r.get("title", ""), zotero="")
         if zotero:
-            to_zotero(x, folder, args.collection, link=not args.zotero_import, find_pdf=find_pdf)
+            to_zotero(x, folder, args.collection, link_files(args), find_pdf, args.tag)
         report.append(x)
         log(f"  {r['doi']}: {x['got'] or 'nothing'}" + (f"  ({x['note']})" if x["note"] else ""))
     with open(run_dir / "fetch_report.csv", "w", newline="", encoding="utf-8-sig") as f:
@@ -780,8 +1222,28 @@ def cmd_fetch(args) -> int:
     if no_pdf:
         log("\nno publisher PDF yet (save one as papers/<doi_with_underscores>/<doi_with_underscores>.pdf, then `ris RUN_DIR`):")
         for x in no_pdf:
-            log(f"  https://doi.org/{x['doi']}  [{'have text' if x['got'] else 'nothing'}]")
+            log(f"  https://doi.org/{x['doi']}  [{'have text' if x['got'] else 'nothing'}]"
+                + (f"  Zotero {x['zotero']}: `attach {x['zotero']} FILE`" if x["zotero"] else ""))
+    if zotero and (args.index or env("LITFLOW_INDEX") == "1"):
+        update_index()
     return 0
+
+
+def cmd_attach(args) -> int:
+    src = Path(args.file)
+    if not src.is_file():
+        sys.exit(f"no such file: {src}")
+    is_pdf = src.read_bytes()[:5] == b"%PDF-"
+    name = args.name or src.name
+    if name.lower().endswith(".pdf") and not is_pdf:
+        sys.exit(f"{src} is not a PDF (probably a saved web page); download it again")
+    ok = zotero_attach(args.key, src, args.link, name)
+    log(f"{'attached' if ok else 'FAILED'}: {name} -> {args.key}")
+    if ok and is_pdf and not name.endswith(".rendered.pdf"):
+        drop_rendered(args.key)
+    if ok and (args.index or env("LITFLOW_INDEX") == "1"):
+        update_index()
+    return 0 if ok else 1
 
 
 def cmd_ris(args) -> int:
@@ -798,9 +1260,13 @@ def cmd_check(_args) -> int:
     log("")
     try:
         requests.get("https://api.openalex.org/works", params=oa_params(per_page=1), timeout=20).raise_for_status()
-        log("OpenAlex search + open-access copies : OK")
+        log("OpenAlex search + open-access copies  : OK" + ("" if KEYS["OPENALEX_API_KEY"] else
+            " (no key: small daily quota shared by your network; a free key fixes that)"))
     except requests.RequestException as e:
-        log(f"OpenAlex                              : FAILED ({e})")
+        log(f"OpenAlex                              : FAILED ({why(e)}; search falls back to Crossref)")
+    log(f"Semantic Scholar                      : {'key set' if KEYS['S2_API_KEY'] else 'no key (works, but often busy)'}")
+    log(f"Unpaywall open-access links           : {'OK' if EMAIL else 'off (set LITFLOW_EMAIL)'}")
+    log("Crossref, Europe PMC, arXiv           : no key needed")
     if KEYS["ELSEVIER_API_KEY"]:
         r = requests.get("https://api.elsevier.com/content/search/scopus", headers=els_headers(), timeout=30,
                          params={"query": "TITLE(catalysis) AND OPENACCESS(0) AND PUBYEAR > 2019", "count": 1})
@@ -818,7 +1284,15 @@ def cmd_check(_args) -> int:
             log(f"Elsevier subscription full text       : {'OK' if sub else 'no (connect to your institution network/VPN, or set ELSEVIER_INSTTOKEN)'}"
                 f"   [tested {doi}]")
     else:
-        log("Elsevier / Scopus                     : no key (search falls back to OpenAlex)")
+        log("Elsevier / Scopus                     : no key (search uses OpenAlex)")
+    if KEYS["WOS_API_KEY"]:
+        try:
+            code = wos_get("", {"usrQuery": "DO=(10.1002/er.1284)", "count": 1}).status_code
+        except requests.RequestException as e:
+            code = why(e)
+        log(f"Web of Science Expanded API           : {'OK' if code == 200 else f'FAILED ({code})'}")
+    else:
+        log("Web of Science                        : no key (optional, institutional)")
     if KEYS["SPRINGER_OA_API_KEY"]:
         r = requests.get("https://api.springernature.com/openaccess/json",
                          params={"q": "keyword:catalysis", "p": 1, "api_key": KEYS["SPRINGER_OA_API_KEY"]}, timeout=30)
@@ -829,23 +1303,25 @@ def cmd_check(_args) -> int:
         cfg = zcli("config").get("data", {}).get("settings", {})
         writes = "web API key" if (env("ZOTERO_API_KEY") or cfg.get("ZOTERO_API_KEY")) else "local only (Zotero 10+: zotero-mcp authorize-local)"
         log(f"Zotero (optional)                     : zotero-cli OK; Zotero {'running' if running else 'NOT running'};"
-            f" writes via {writes}; Find PDF plugin {'OK' if http_ok(FIND_PDF, {'X-Find-PDF': '1'}) else 'not installed'}")
+            f" writes via {writes}; Find PDF plugin {'OK' if http_ok(FIND_PDF, {'X-Find-PDF': '1'}) else 'not installed'};"
+            f" files {'copied into Zotero storage' if env('LITFLOW_ZOTERO_FILES').lower() == 'import' else 'linked'};"
+            f" semantic index update after fetch {'on' if env('LITFLOW_INDEX') == '1' else 'off'}")
     else:
         log("Zotero (optional)                     : zotero-cli not installed (library.ris works without it)")
     return 0
 
 
-# ------------------------------------------------------------------ main
 # ------------------------------------------------------------------ selftest
 # One known paper per source: (what it tests, DOI, key it needs, what fetch must return)
 SELFTEST = [
     ("Open access (no key)", "10.1016/j.isci.2018.04.008", None, "pdf"),
+    ("arXiv preprint (no key)", "10.48550/arXiv.1303.5112", None, "pdf"),
     ("Elsevier subscription", "10.1016/j.ijhydene.2009.08.088", "ELSEVIER_API_KEY", "text+figures"),
     ("Wiley TDM", "10.1002/er.1284", "WILEY_TDM_TOKEN", "pdf"),
     ("Springer open access", "10.1007/s10853-020-05509-2", "SPRINGER_OA_API_KEY", "text+figures"),
 ]
 HINTS = {"Elsevier subscription": "needs your institution's network/VPN or ELSEVIER_INSTTOKEN",
-         "Wiley TDM": "check the token (Wiley Online Library → TDM)",
+         "Wiley TDM": "needs your institution's network/VPN; on it, check the token (Wiley Online Library → TDM)",
          "Springer open access": "check the key at dev.springernature.com"}
 
 
@@ -858,19 +1334,24 @@ def cmd_selftest(args) -> int:
             ok, detail = fn()
             results.append((name, "PASS" if ok else "FAIL", detail))
         except Exception as e:  # report, don't crash: the point is to see every step
-            results.append((name, "FAIL", f"{type(e).__name__}: {str(e)[:120]}"))
+            results.append((name, "FAIL", why(e) if isinstance(e, requests.RequestException)
+                            else f"{type(e).__name__}: {str(e)[:120]}"))
         log(f"  {results[-1][1]:<4}  {name}")
 
     tmp = HOME / "runs" / f"selftest-{dt.datetime.now():%Y%m%d-%H%M%S}"
     log(f"selftest in {tmp}")
-    scopus = bool(KEYS["ELSEVIER_API_KEY"])
 
-    def search():
-        rows = (scopus_search if scopus else openalex_search)("hydrogen storage", 3, None, "relevance")
-        return bool(rows), f"{'Scopus' if scopus else 'OpenAlex'}: {len(rows)} results"
+    def search():  # as `search` does it, including the fall-back when a source is down
+        rows = do_search(argparse.Namespace(query="hydrogen storage", n=3, year_from=None, sort="relevance", source="auto"))
+        return bool(rows), f"{len(rows)} results"
     step("Search", search)
-    step("Related papers (OpenAlex)",
-         lambda: (lambda r: (bool(r), f"{len(r)} similar papers"))(related(SELFTEST[0][1], 3, "similar")))
+    step("Related papers", lambda: (lambda r: (bool(r), f"{len(r)} citing papers"))(related(SELFTEST[0][1], 3, "citations")))
+    for s in ("openalex", "crossref", "europepmc", "arxiv", "wos"):
+        if s == "wos" and not KEYS["WOS_API_KEY"]:
+            results.append(("Search: wos", "SKIP", "WOS_API_KEY not set (optional)"))
+            continue
+        step(f"Search: {s}", lambda s=s: (lambda r: (bool(r), f"{len(r)} results"))(
+            SOURCES[s]("hydrogen storage", 3, None, "relevance")))
 
     for name, doi, key, want in SELFTEST:
         if key and not KEYS[key]:
@@ -902,10 +1383,12 @@ def cmd_selftest(args) -> int:
         def zotero():
             doi = SELFTEST[0][1]
             x = {"doi": doi, "got": "pdf", "zotero": ""}
-            to_zotero(x, tmp / "papers" / safe_name(doi), "litflow-selftest", link=True, find_pdf=False)
+            # "duplicate": always a new item, so the clean-up below can't touch one the user already has
+            to_zotero(x, tmp / "papers" / safe_name(doi), "litflow-selftest", link_files(args), False,
+                      if_exists="duplicate")
             if not x["zotero"]:
                 return False, "could not add the item (see the message above; SETUP.md section 4)"
-            kids = zcli("get", "children", x["zotero"]).get("data", {}).get("items", [])
+            kids = attachments(x["zotero"])
             zcli("delete", "item", x["zotero"])  # clean up: item to Zotero's trash, collection removed
             cols = zcli("get", "collections").get("data", [])
             cols = cols if isinstance(cols, list) else cols.get("collections", cols.get("items", []))
@@ -927,6 +1410,7 @@ def cmd_selftest(args) -> int:
     return 1 if fails else 0
 
 
+# ------------------------------------------------------------------ main
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -936,31 +1420,58 @@ def main() -> int:
         p.add_argument("-n", type=int, default=20)
         p.add_argument("--out", help="run folder (default: $LITFLOW_HOME/runs/<time>_<query>)")
         p.add_argument("--no-abstracts", action="store_true")
-    p = sub.add_parser("search", help="search Scopus (with an Elsevier key) or OpenAlex")
-    p.add_argument("query")
-    listing(p)
-    p.add_argument("--year-from", type=int)
-    p.add_argument("--sort", choices=["relevance", "cited", "date"], default="relevance")
-    p.add_argument("--source", choices=["auto", "scopus", "openalex"], default="auto")
+        p.add_argument("--no-wos", action="store_true", help="skip the Web of Science times-cited lookup")
+
+    def search_opts(p):
+        p.add_argument("query", help="plain words, or the full syntax of Scopus / Web of Science / arXiv")
+        listing(p)
+        p.add_argument("--year-from", type=int)
+        p.add_argument("--sort", choices=["relevance", "cited", "date"], default="relevance")
+        p.add_argument("--source", default="auto",
+                       help=f"auto (default), one of {', '.join(SOURCES)}, or several joined by commas")
+
+    def index_opt(p):
+        p.add_argument("--index", action="store_true",
+                       help="update zotero-cli's semantic search index afterwards (always, with LITFLOW_INDEX=1)")
+
+    def fetch_opts(p):
+        p.add_argument("--zotero", action="store_true", help="also add to Zotero (needs zotero-cli)")
+        p.add_argument("--collection", help="Zotero collection, e.g. 'Hydrogen/TiFe' (implies --zotero)")
+        p.add_argument("--tag", help="Zotero tag for the added papers")
+        p.add_argument("--zotero-import", action="store_true",
+                       help="copy files into Zotero storage instead of linking them (always, with LITFLOW_ZOTERO_FILES=import)")
+        index_opt(p)
+    p = sub.add_parser("search", help="search one or more sources")
+    search_opts(p)
     p.set_defaults(fn=cmd_search)
-    p = sub.add_parser("related", help="similar, citing or referenced papers (OpenAlex)")
+    p = sub.add_parser("run", help="search, then fetch every result")
+    search_opts(p)
+    fetch_opts(p)
+    p.set_defaults(fn=cmd_run)
+    p = sub.add_parser("related", help="similar (OpenAlex), citing or referenced papers")
     p.add_argument("doi")
     listing(p)
     p.add_argument("--mode", choices=["similar", "citations", "references"], default="similar")
+    p.add_argument("--source", choices=["auto", "openalex", "s2", "wos"], default="auto")
     p.set_defaults(fn=cmd_related)
     p = sub.add_parser("fetch", help="download full text")
     p.add_argument("run_dir", nargs="?")
     p.add_argument("--only", help="result numbers, e.g. 1,4,7")
     p.add_argument("--dois", nargs="+")
     p.add_argument("--out")
-    p.add_argument("--zotero", action="store_true", help="also add to Zotero (needs zotero-cli)")
-    p.add_argument("--collection", help="Zotero collection, e.g. 'Hydrogen/TiFe' (implies --zotero)")
-    p.add_argument("--zotero-import", action="store_true",
-                   help="copy files into Zotero storage instead of linking them (uses Zotero cloud quota)")
+    fetch_opts(p)
     p.set_defaults(fn=cmd_fetch)
+    p = sub.add_parser("attach", help="attach a local file (e.g. a browser-downloaded PDF) to a Zotero item")
+    p.add_argument("key", help="Zotero item key")
+    p.add_argument("file")
+    p.add_argument("--name", help="file name in Zotero (default: the source name)")
+    p.add_argument("--link", action="store_true", help="link the file where it is instead of copying it into Zotero")
+    index_opt(p)
+    p.set_defaults(fn=cmd_attach)
     p = sub.add_parser("selftest", help="run the whole workflow on known papers and report what works")
     p.add_argument("--zotero", action="store_true", help="test Zotero even if it doesn't answer a ping")
     p.add_argument("--keep", action="store_true", help="keep the downloaded test files")
+    p.add_argument("--zotero-import", action="store_true", help="test copying files into Zotero storage")
     p.set_defaults(fn=cmd_selftest)
     p = sub.add_parser("ris", help="rebuild library.ris for a run")
     p.add_argument("run_dir")

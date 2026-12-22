@@ -10,7 +10,7 @@
     {
       "name": "literature-review",
       "source": "./",
-      "description": "Search the literature and download full text (Elsevier, Wiley, Springer, open access) with figures and tables, into a folder or Zotero"
+      "description": "Search the literature (no key or VPN needed) and download full text with figures and tables, into Zotero or a folder"
     }
   ]
 }
